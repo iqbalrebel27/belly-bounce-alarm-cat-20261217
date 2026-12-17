@@ -7,5 +7,5 @@
 A tiny twin-bell alarm clock cannonball-bounces off a huge sleeping orange
 cat's belly — and the cat does not even stir. Caption-free, no text.
 
-`main.py` (Pillow, deterministic) draws the 1024x1024 `entry.png` into
-`$MAKEFUN_OUTPUT_DIR` (or `/output`), mirrored to `output/entry.png`.
+`main.py` (Python standard library only, deterministic) draws the
+1024x1024 `entry.png` / `image.png` into `$MAKEFUN_OUTPUT_DIR` or `/output`.

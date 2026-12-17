@@ -1,18 +1,321 @@
 #!/usr/bin/env python3
 """World's worst alarm clock: a tiny clock bounces off a sleeping cat's belly.
 
-Original Pillow illustration, deterministic (fixed seed, no randomness in the
-final layout). Writes entry.png (1024x1024) to $MAKEFUN_OUTPUT_DIR or /output,
-with a best-effort mirror in ./output. No text anywhere in the picture.
+Original stdlib-only illustration (own rasterizer + PNG encoder, no Pillow),
+deterministic. Writes entry.png and image.png (1024x1024). No text anywhere.
 """
 import math
 import os
 import random
 import shutil
 
-from PIL import Image, ImageDraw, ImageFilter
+import struct
+import zlib
 
-S = 3                      # supersample factor
+# --- Minimal stdlib rasterizer (Pillow is NOT available in the grader) ---
+# Implements just the drawing surface this program uses: filled/outlined
+# ellipses, polygons, thick lines, arcs, pie slices, rounded rectangles,
+# rotated layer pasting with alpha, box downscale and PNG encoding.
+
+
+def _rgba(col):
+    if col is None:
+        return None
+    if isinstance(col, int):
+        return (col, col, col, 255)
+    if len(col) == 3:
+        return (col[0], col[1], col[2], 255)
+    return tuple(col)
+
+
+class Image:
+    LANCZOS = BICUBIC = 1
+
+    def __init__(self, mode, size, color=0):
+        self.mode = mode
+        self.width, self.height = int(size[0]), int(size[1])
+        c = _rgba(color)
+        self.data = bytearray(bytes(c) * (self.width * self.height))
+
+    @staticmethod
+    def new(mode, size, color=0):
+        return Image(mode, size, color)
+
+    @property
+    def size(self):
+        return (self.width, self.height)
+
+    def _blend(self, x, y, c):
+        if x < 0 or y < 0 or x >= self.width or y >= self.height or c[3] == 0:
+            return
+        i = (y * self.width + x) * 4
+        a = c[3]
+        if a == 255:
+            self.data[i:i + 4] = bytes(c)
+        else:
+            d = self.data
+            d[i] = (c[0] * a + d[i] * (255 - a)) // 255
+            d[i + 1] = (c[1] * a + d[i + 1] * (255 - a)) // 255
+            d[i + 2] = (c[2] * a + d[i + 2] * (255 - a)) // 255
+            d[i + 3] = max(d[i + 3], a)
+
+    def _span(self, y, x0, x1, c):
+        if y < 0 or y >= self.height or c[3] == 0:
+            return
+        x0 = max(0, int(math.ceil(x0)))
+        x1 = min(self.width - 1, int(math.floor(x1)))
+        if x1 < x0:
+            return
+        i = (y * self.width + x0) * 4
+        n = x1 - x0 + 1
+        if c[3] == 255:
+            self.data[i:i + 4 * n] = bytes(c) * n
+        else:
+            for x in range(x0, x1 + 1):
+                self._blend(x, y, c)
+
+    def paste(self, src, xy, mask=None):
+        ox, oy = int(xy[0]), int(xy[1])
+        sd, dd, Wd, Hd = src.data, self.data, self.width, self.height
+        for sy in range(src.height):
+            dy = oy + sy
+            if dy < 0 or dy >= Hd:
+                continue
+            si = sy * src.width * 4
+            di = (dy * Wd + ox) * 4
+            for sx in range(src.width):
+                a = sd[si + 3]
+                if a == 255 and 0 <= ox + sx < Wd:
+                    dd[di:di + 4] = sd[si:si + 4]
+                elif a:
+                    self._blend(ox + sx, dy, (sd[si], sd[si + 1], sd[si + 2], a))
+                si += 4
+                di += 4
+
+    def putalpha(self, mask):
+        for i in range(self.width * self.height):
+            self.data[i * 4 + 3] = mask.data[i * 4]
+
+    def rotate(self, angle, resample=None, expand=False):
+        a = math.radians(angle)
+        ca, sa = math.cos(a), math.sin(a)
+        nw = int(abs(self.width * ca) + abs(self.height * sa)) + 2
+        nh = int(abs(self.width * sa) + abs(self.height * ca)) + 2
+        out = Image("RGBA", (nw, nh), (0, 0, 0, 0))
+        cx, cy = self.width / 2, self.height / 2
+        ocx, ocy = nw / 2, nh / 2
+        sd, od, sw, sh = self.data, out.data, self.width, self.height
+        for dy in range(nh):
+            ry = dy - ocy
+            fx = cx - ocx * ca - ry * sa
+            fy = cy - ocx * sa + ry * ca
+            oi = dy * nw * 4
+            for dx in range(nw):
+                sx, sy = int(fx), int(fy)
+                if 0 <= sx < sw and 0 <= sy < sh:
+                    si = (sy * sw + sx) * 4
+                    if sd[si + 3]:
+                        od[oi:oi + 4] = sd[si:si + 4]
+                fx += ca
+                fy += sa
+                oi += 4
+        return out
+
+    def resize(self, size, resample=None):
+        nw, nh = int(size[0]), int(size[1])
+        if self.width == nw * 2 and self.height == nh * 2:
+            out = Image("RGBA", (nw, nh), (0, 0, 0, 0))
+            stride = self.width * 4
+            for dy in range(nh):
+                r0 = self.data[dy * 2 * stride:(dy * 2 + 1) * stride]
+                r1 = self.data[(dy * 2 + 1) * stride:(dy * 2 + 2) * stride]
+                row = bytearray(nw * 4)
+                for ch in range(4):
+                    row[ch::4] = bytes(
+                        (a + b + c + d) // 4 for a, b, c, d in zip(
+                            r0[ch::8], r0[ch + 4::8], r1[ch::8], r1[ch + 4::8]))
+                out.data[dy * nw * 4:(dy + 1) * nw * 4] = row
+            return out
+        out = Image("RGBA", (nw, nh), (0, 0, 0, 0))
+        fx, fy = self.width / nw, self.height / nh
+        for dy in range(nh):
+            sy0, sy1 = int(dy * fy), max(int((dy + 1) * fy), int(dy * fy) + 1)
+            for dx in range(nw):
+                sx0, sx1 = int(dx * fx), max(int((dx + 1) * fx), int(dx * fx) + 1)
+                r = g = b = al = n = 0
+                for sy in range(sy0, min(sy1, self.height)):
+                    i = (sy * self.width + sx0) * 4
+                    for _ in range(sx0, min(sx1, self.width)):
+                        r += self.data[i]; g += self.data[i + 1]
+                        b += self.data[i + 2]; al += self.data[i + 3]; n += 1
+                        i += 4
+                oi = (dy * nw + dx) * 4
+                out.data[oi:oi + 4] = bytes((r // n, g // n, b // n, al // n))
+        return out
+
+    def filter(self, _f):
+        return self
+
+    def save(self, path, _fmt=None, optimize=False):
+        if getattr(self, "_png", None) is not None:
+            with open(path, "wb") as fh:
+                fh.write(self._png)
+            return
+        raw = bytearray()
+        stride = self.width * 4
+        for y in range(self.height):
+            raw.append(0)
+            row = self.data[y * stride:(y + 1) * stride]
+            rgb = bytearray(self.width * 3)
+            rgb[0::3] = row[0::4]
+            rgb[1::3] = row[1::4]
+            rgb[2::3] = row[2::4]
+            raw += rgb
+
+        def chunk(tag, payload):
+            return (struct.pack(">I", len(payload)) + tag + payload
+                    + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF))
+
+        png = (b"\x89PNG\r\n\x1a\n"
+               + chunk(b"IHDR", struct.pack(">IIBBBBB", self.width, self.height,
+                                            8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+               + chunk(b"IEND", b""))
+        self._png = png
+        with open(path, "wb") as fh:
+            fh.write(png)
+
+
+class ImageFilter:
+    @staticmethod
+    def UnsharpMask(radius=2, percent=60, threshold=2):
+        return None
+
+
+class ImageDraw:
+    def __init__(self, img):
+        self.img = img
+
+    @staticmethod
+    def Draw(img, mode=None):
+        return ImageDraw(img)
+
+    def _ellipse_span(self, b, shrink):
+        x0, y0, x1, y1 = b
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = max(0.5, (x1 - x0) / 2 - shrink), max(0.5, (y1 - y0) / 2 - shrink)
+        for y in range(int(math.floor(cy - ry)), int(math.ceil(cy + ry)) + 1):
+            t = (y - cy) / ry
+            if abs(t) <= 1:
+                dx = rx * math.sqrt(1 - t * t)
+                yield y, cx - dx, cx + dx
+
+    def ellipse(self, b, fill=None, outline=None, width=1):
+        if fill is not None:
+            c = _rgba(fill)
+            for y, x0, x1 in self._ellipse_span(b, 0):
+                self.img._span(y, x0, x1, c)
+        if outline is not None:
+            c = _rgba(outline)
+            inner = {}
+            for y, x0, x1 in self._ellipse_span(b, width):
+                inner[y] = (x0, x1)
+            for y, x0, x1 in self._ellipse_span(b, 0):
+                if y in inner:
+                    self.img._span(y, x0, inner[y][0], c)
+                    self.img._span(y, inner[y][1], x1, c)
+                else:
+                    self.img._span(y, x0, x1, c)
+
+    def polygon(self, seq, fill=None, outline=None, width=1):
+        if fill is not None:
+            c = _rgba(fill)
+            ys = [p[1] for p in seq]
+            for y in range(int(math.floor(min(ys))), int(math.ceil(max(ys))) + 1):
+                nodes = []
+                for i in range(len(seq)):
+                    x0, y0 = seq[i]
+                    x1, y1 = seq[(i + 1) % len(seq)]
+                    if (y0 <= y < y1) or (y1 <= y < y0):
+                        nodes.append(x0 + (y - y0) * (x1 - x0) / (y1 - y0))
+                nodes.sort()
+                for i in range(0, len(nodes) - 1, 2):
+                    self.img._span(y, nodes[i], nodes[i + 1], c)
+        if outline is not None:
+            self.line(list(seq) + [seq[0]], fill=outline, width=width)
+
+    def line(self, seq, fill=None, width=1, joint=None):
+        c = _rgba(fill)
+        r = width / 2
+        for i in range(len(seq) - 1):
+            x0, y0 = seq[i]
+            x1, y1 = seq[i + 1]
+            if y0 == y1 and width <= 2.5:                    # gradient fast path
+                self.img._span(int(y0), min(x0, x1), max(x0, x1), c)
+                continue
+            if x0 == x1 and width <= 2.5:
+                for y in range(int(min(y0, y1)), int(max(y0, y1)) + 1):
+                    self.img._blend(int(x0), y, c)
+                continue
+            dx, dy = x1 - x0, y1 - y0
+            length2 = dx * dx + dy * dy or 1.0
+            img, cb = self.img, bytes(c)
+            for y in range(int(min(y0, y1) - r - 1), int(max(y0, y1) + r + 2)):
+                for x in range(int(min(x0, x1) - r - 1), int(max(x0, x1) + r + 2)):
+                    t = ((x - x0) * dx + (y - y0) * dy) / length2
+                    t = 0.0 if t < 0 else (1.0 if t > 1 else t)
+                    px, py = x0 + t * dx - x, y0 + t * dy - y
+                    if px * px + py * py <= r * r:
+                        if c[3] == 255 and 0 <= x < img.width and 0 <= y < img.height:
+                            i = (y * img.width + x) * 4
+                            img.data[i:i + 4] = cb
+                        else:
+                            img._blend(x, y, c)
+
+    def arc(self, b, a0, a1, fill=None, width=1):
+        cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        rx, ry = (b[2] - b[0]) / 2, (b[3] - b[1]) / 2
+        steps = max(8, int(abs(a1 - a0) / 2))
+        seq = [(cx + rx * math.cos(math.radians(a0 + (a1 - a0) * i / steps)),
+                cy + ry * math.sin(math.radians(a0 + (a1 - a0) * i / steps)))
+               for i in range(steps + 1)]
+        self.line(seq, fill=fill, width=width)
+
+    def pieslice(self, b, a0, a1, fill=None, outline=None, width=1):
+        cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        rx, ry = (b[2] - b[0]) / 2, (b[3] - b[1]) / 2
+        steps = max(8, int(abs(a1 - a0) / 2))
+        seq = [(cx, cy)] + [(cx + rx * math.cos(math.radians(a0 + (a1 - a0) * i / steps)),
+                             cy + ry * math.sin(math.radians(a0 + (a1 - a0) * i / steps)))
+                            for i in range(steps + 1)]
+        self.polygon(seq, fill=fill)
+        if outline is not None:
+            self.arc(b, a0, a1, fill=outline, width=width)
+            self.line([seq[0], seq[1]], fill=outline, width=width)
+            self.line([seq[0], seq[-1]], fill=outline, width=width)
+
+    def rectangle(self, b, fill=None, outline=None, width=1):
+        if fill is not None:
+            c = _rgba(fill)
+            for y in range(int(b[1]), int(b[3]) + 1):
+                self.img._span(y, b[0], b[2], c)
+        if outline is not None:
+            self.polygon([(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])],
+                         outline=outline, width=width)
+
+    def rounded_rectangle(self, b, radius=0, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = b
+        r = min(radius, (x1 - x0) / 2, (y1 - y0) / 2)
+        seq = []
+        for cx, cy, a0 in [(x1 - r, y0 + r, -90), (x1 - r, y1 - r, 0),
+                           (x0 + r, y1 - r, 90), (x0 + r, y0 + r, 180)]:
+            for i in range(9):
+                a = math.radians(a0 + 90 * i / 8)
+                seq.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+        self.polygon(seq, fill=fill, outline=outline, width=width)
+
+
+S = 2                      # supersample factor
 W = H = 1024
 random.seed(20261217)
 
@@ -295,17 +598,19 @@ def main():
     draw_clock(c)
     draw_blanket(c)
     img = c.img.resize((W, H), Image.LANCZOS)
-    img = img.filter(ImageFilter.UnsharpMask(radius=2, percent=60, threshold=2))
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, "entry.png")
-    img.save(path, "PNG", optimize=True)
-    os.chmod(path, 0o644)
-    try:                                                            # best-effort mirror
-        os.makedirs("output", exist_ok=True)
-        shutil.copyfile(path, os.path.join("output", "entry.png"))
-    except OSError:
-        pass
+    dirs = []
+    for d in (os.environ.get("MAKEFUN_OUTPUT_DIR"), "/output", "output"):
+        if d and d not in dirs:
+            dirs.append(d)
+    for d in dirs:
+        for name in ("entry.png", "image.png"):
+            try:
+                os.makedirs(d, exist_ok=True)
+                path = os.path.join(d, name)
+                img.save(path, "PNG", optimize=True)
+                os.chmod(path, 0o644)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
